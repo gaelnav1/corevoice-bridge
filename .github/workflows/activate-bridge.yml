@@ -1,0 +1,62 @@
+name: Activate central bridge
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/activate-bridge.yml'
+permissions:
+  contents: read
+concurrency:
+  group: corevoice-bridge-production
+  cancel-in-progress: false
+jobs:
+  activate:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify Google and synchronize Vercel runtime
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          SPREADSHEET_ID: ${{ vars.SPREADSHEET_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          COREVOICE_ADMIN_KEY: ${{ secrets.COREVOICE_ADMIN_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          import {createSign} from 'node:crypto';
+          const {GOOGLE_SERVICE_ACCOUNT_JSON:keyJson,SPREADSHEET_ID:id,VERCEL_TOKEN:token,COREVOICE_ADMIN_KEY:admin}=process.env;
+          if(!keyJson||!id||!token)throw Error('Missing central configuration');
+          const key=JSON.parse(keyJson),enc=o=>Buffer.from(JSON.stringify(o)).toString('base64url'),now=Math.floor(Date.now()/1000);
+          const msg=enc({alg:'RS256',typ:'JWT'})+'.'+enc({iss:key.client_email,scope:'https://www.googleapis.com/auth/spreadsheets',aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+600});
+          const assertion=msg+'.'+createSign('RSA-SHA256').update(msg).sign(key.private_key,'base64url');
+          const auth=await fetch('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams({grant_type:'urn:ietf:params:oauth:grant-type:jwt-bearer',assertion})});
+          if(!auth.ok)throw Error('Google auth HTTP '+auth.status);
+          const {access_token}=await auth.json();
+          const root='https://sheets.googleapis.com/v4/spreadsheets/'+encodeURIComponent(id);
+          const gh={Authorization:'Bearer '+access_token,'Content-Type':'application/json'};
+          const r=await fetch(root+'?fields=properties(title),sheets(properties(sheetId,title))',{headers:gh});
+          if(!r.ok)throw Error('Google Sheets HTTP '+r.status);
+          const db=await r.json();
+          if(db.properties?.title!=='COREVOICE ORDEN')throw Error('Unexpected database');
+          console.log('Google Sheets: verified');
+          const team='team_Oy4GcZYkscB7u1LGCptippSy',name='corevoice-bridge';
+          const vh={Authorization:'Bearer '+token,'Content-Type':'application/json'};
+          const v=async(path,method='GET',body)=>{const sep=path.includes('?')?'&':'?';const resp=await fetch('https://api.vercel.com'+path+sep+'teamId='+team,{method,headers:vh,...(body?{body:JSON.stringify(body)}:{})});if(!resp.ok)throw Error('Vercel '+method+' '+path.split('?')[0]+' HTTP '+resp.status);return resp.json();};
+          const p=await v('/v9/projects/'+name);
+          if(p.name!==name||p.link?.type!=='github'||String(p.link?.org).toLowerCase()!=='gaelnav1'||String(p.link?.repo).toLowerCase()!==name)throw Error('Unexpected Vercel project or Git link');
+          console.log('Vercel project: verified');
+          if(!db.sheets.some(s=>s.properties.title==='BRIDGE_IDENTITIES')){
+            const create=await fetch(root+':batchUpdate',{method:'POST',headers:gh,body:JSON.stringify({requests:[{addSheet:{properties:{sheetId:65001,title:'BRIDGE_IDENTITIES',gridProperties:{rowCount:1000,columnCount:7,frozenRowCount:1}}}},{updateCells:{start:{sheetId:65001,rowIndex:0,columnIndex:0},rows:[{values:['key_id','subject','token_hash','scopes','status','created_at','revoked_at'].map(stringValue=>({userEnteredValue:{stringValue}}))}],fields:'userEnteredValue'}}]})});
+            if(!create.ok)throw Error('Identity registry initialization HTTP '+create.status);
+          }
+          console.log('Identity registry: present');
+          const variables={GOOGLE_SERVICE_ACCOUNT_JSON:keyJson,SPREADSHEET_ID:id};
+          if(admin){if(!/^[a-f0-9]{64}$/i.test(admin))throw Error('Invalid administrator key format');variables.COREVOICE_ADMIN_KEY=admin;}
+          for(const [key,value] of Object.entries(variables)){
+            await v('/v10/projects/'+p.id+'/env?upsert=true','POST',{key,value,type:'encrypted',target:['production']});
+            console.log('Synchronized '+key);
+          }
+          const d=await v('/v13/deployments','POST',{name,project:p.id,target:'production',gitSource:{type:'github',repoId:1482743284,ref:'main'}});
+          console.log('Deployment requested: '+d.id);
+          if(!admin)console.log('Administrator credential not configured; data connection only.');
+          JS
